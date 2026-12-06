@@ -171,7 +171,13 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
     };
     _proto2.setOptions = function setOptions(options) {
       this._options = options;
-    };
+    }
+    /**
+     * Called once after a refresh tick has pushed all of its draw() calls.
+     * Backends that batch/diff updates (the terminal backend) flush their
+     * accumulated output here. Default is a no-op for immediate-mode backends.
+     */;
+    _proto2.flush = function flush() {};
     return Backend;
   }();
   var Canvas = /*#__PURE__*/function (_Backend) {
@@ -1260,14 +1266,19 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
     return colorCache[color$1];
   }
   function clearToAnsi(bg) {
-    return "\x1B[0;48;5;" + termcolor(bg) + "m\x1B[2J";
+    return "\x1B[0;48;5;" + bg + "m\x1B[2J";
   }
   function colorToAnsi(fg, bg) {
-    return "\x1B[0;38;5;" + termcolor(fg) + ";48;5;" + termcolor(bg) + "m";
+    return "\x1B[0;38;5;" + fg + ";48;5;" + bg + "m";
   }
   function positionToAnsi(x, y) {
     return "\x1B[" + (y + 1) + ";" + (x + 1) + "H";
   }
+  /**
+   * Quantize a CSS color to an xterm 256-color palette index, using the same
+   * 6x6x6 color cube mapping as the legacy terminal output. Two different
+   * color spellings that map to the same index are the same on screen.
+   */
   function termcolor(color$1) {
     var SRC_COLORS = 256.0;
     var DST_COLORS = 6.0;
@@ -1278,6 +1289,34 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
     var b = Math.floor(rgb[2] * COLOR_RATIO);
     return r * 36 + g * 6 + b * 1 + 16;
   }
+  /** Display column width of a string (East Asian wide / fullwidth = 2). */
+  function stringWidth(str) {
+    var width = 0;
+    for (var _iterator = _createForOfIteratorHelperLoose(str), _step; !(_step = _iterator()).done;) {
+      var ch = _step.value;
+      var cp = ch.codePointAt(0);
+      var wide = cp >= 0x1100 && (cp <= 0x115f || cp === 0x2329 || cp === 0x232a || cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f || cp >= 0xac00 && cp <= 0xd7a3 || cp >= 0xf900 && cp <= 0xfaff || cp >= 0xfe10 && cp <= 0xfe19 || cp >= 0xfe30 && cp <= 0xfe6f || cp >= 0xff00 && cp <= 0xff60 || cp >= 0xffe0 && cp <= 0xffe6 || cp >= 0x1f300 && cp <= 0x1f64f || cp >= 0x1f900 && cp <= 0x1f9ff || cp >= 0x20000 && cp <= 0x3fffd);
+      width += wide ? 2 : 1;
+    }
+    return width;
+  }
+  /**
+   * Terminal backend for the "term" layout.
+   *
+   * The game redraws every cell of the map on each turn, but the terminal only
+   * needs the slots whose state actually changed. This backend memoizes the
+   * last emitted state per grid slot and, once per refresh tick (flush()),
+   * emits a compact diff:
+   *   - changed slots are walked in draw order,
+   *   - contiguous slots share one cursor move and one SGR run,
+   *   - unchanged slots produce zero bytes.
+   *
+   * A full redraw (Display dirty === true, i.e. the first frame or a
+   * spectator-join repaint) starts with the full-screen clear sequence and is
+   * encoded with the same cursor/color bookkeeping as the historical backend,
+   * so the emitted frame is self-contained and its terminal effect is identical
+   * to the previous implementation.
+   */
   var Term = /*#__PURE__*/function (_Backend3) {
     _inheritsLoose(Term, _Backend3);
     function Term() {
@@ -1285,7 +1324,11 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       _this8 = _Backend3.call(this) || this;
       _this8._offset = [0, 0];
       _this8._cursor = [-1, -1];
-      _this8._lastColor = "";
+      _this8._lastFg = -1;
+      _this8._lastBg = -1;
+      _this8._shadow = new Map();
+      _this8._pending = new Map();
+      _this8._fullFrame = false;
       return _this8;
     }
     var _proto8 = Term.prototype;
@@ -1301,7 +1344,18 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       });
     };
     _proto8.clear = function clear() {
-      process.stdout.write(clearToAnsi(this._options.bg));
+      var bg = termcolor(this._options.bg);
+      process.stdout.write(clearToAnsi(bg));
+      // The clear sequence is SGR reset + background followed by ED 2J:
+      // the whole grid becomes spaces on the new background and the active
+      // foreground returns to the terminal default. Reset the encoder's
+      // caches accordingly so the repaint always emits explicit colors.
+      this._lastFg = -1;
+      this._lastBg = bg;
+      this._cursor = [-1, -1];
+      this._shadow.clear();
+      this._pending.clear();
+      this._fullFrame = true;
     };
     _proto8.draw = function draw(data, clearBefore) {
       // determine where to draw what with what colors
@@ -1310,7 +1364,7 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
         ch = data[2],
         fg = data[3],
         bg = data[4];
-      // determine if we need to move the terminal cursor
+      // terminal coordinates (display grid + centering offset)
       var dx = this._offset[0] + x;
       var dy = this._offset[1] + y;
       var size = this.computeSize();
@@ -1320,39 +1374,179 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       if (dy < 0 || dy >= size[1]) {
         return;
       }
-      if (dx !== this._cursor[0] || dy !== this._cursor[1]) {
-        process.stdout.write(positionToAnsi(dx, dy));
-        this._cursor[0] = dx;
-        this._cursor[1] = dy;
+      var fgIndex = termcolor(fg);
+      var bgIndex = termcolor(bg);
+      // Match the legacy glyph resolution: a string is written verbatim, an
+      // array contributes its first element, null writes nothing unless the
+      // caller asked to clear the cell (then a space is used).
+      var glyph;
+      if (ch == null) {
+        glyph = null;
+      } else if (Array.isArray(ch)) {
+        glyph = ch.length ? String(ch[0]) : null;
+      } else {
+        glyph = ch;
       }
-      // terminals automatically clear, but if we're clearing when we're
-      // not otherwise provided with a character, just use a space instead
-      if (clearBefore) {
-        if (!ch) {
-          ch = " ";
+      if (glyph == null) {
+        if (clearBefore) {
+          glyph = " ";
+        } else {
+          return;
         }
       }
-      // if we're not clearing and not provided with a character, do nothing
-      if (!ch) {
+      var key = dx + "," + dy;
+      this._pending.set(key, {
+        x: dx,
+        y: dy,
+        glyph: glyph,
+        fg: fgIndex,
+        bg: bgIndex
+      });
+    }
+    /**
+     * Encode the tick's collected slots as a compact diff and write one frame.
+     * Called once by Display._tick after all draw() calls.
+     */;
+    _proto8.flush = function flush() {
+      if (this._pending.size === 0) {
+        this._fullFrame = false;
         return;
       }
-      // determine if we need to change colors
-      var newColor = colorToAnsi(fg, bg);
-      if (newColor !== this._lastColor) {
-        process.stdout.write(newColor);
-        this._lastColor = newColor;
+      var _this$computeSize = this.computeSize(),
+        cols = _this$computeSize[0];
+      var out = [];
+      if (this._fullFrame) {
+        // Full repaint: every cached slot is (re)painted using the exact
+        // historical cursor bookkeeping (+1 slot per draw, tabs included)
+        // and color-cache rules. This keeps the frame's terminal effect
+        // (including the library's double-width CJK convention) identical
+        // to the legacy backend while still batching the writes.
+        this._encodeFullFrame(out, cols);
+      } else {
+        this._encodeDiff(out);
       }
-      if (ch != '\t') {
-        // write the provided symbol to the display
-        var chars = [].concat(ch);
-        process.stdout.write(chars[0]);
+      process.stdout.write(out.join(""));
+      // Commit the emitted slot states to the shadow.
+      for (var _iterator2 = _createForOfIteratorHelperLoose(this._pending.values()), _step2; !(_step2 = _iterator2()).done;) {
+        var p = _step2.value;
+        this._shadow.set(p.x + "," + p.y, {
+          glyph: p.glyph,
+          fg: p.fg,
+          bg: p.bg
+        });
       }
-      // update our position, given that we wrote a character
-      this._cursor[0]++;
-      if (this._cursor[0] >= size[0]) {
-        this._cursor[0] = 0;
-        this._cursor[1]++;
+      this._pending.clear();
+      this._fullFrame = false;
+    }
+    /**
+     * Legacy-faithful encoding of a complete repaint. Mirrors the control flow
+     * of the original Term.draw() for the whole ordered slot batch.
+     */;
+    _proto8._encodeFullFrame = function _encodeFullFrame(out, cols) {
+      var curX = this._cursor[0];
+      var curY = this._cursor[1];
+      var lastFg = this._lastFg;
+      var lastBg = this._lastBg;
+      for (var _iterator3 = _createForOfIteratorHelperLoose(this._pending.values()), _step3; !(_step3 = _iterator3()).done;) {
+        var p = _step3.value;
+        if (p.x !== curX || p.y !== curY) {
+          out.push(positionToAnsi(p.x, p.y));
+          curX = p.x;
+          curY = p.y;
+        }
+        if (p.fg !== lastFg || p.bg !== lastBg) {
+          out.push(colorToAnsi(p.fg, p.bg));
+          lastFg = p.fg;
+          lastBg = p.bg;
+        }
+        if (p.glyph !== "\t") {
+          out.push(p.glyph);
+        }
+        // Historical bookkeeping advances one grid slot per draw call
+        // (the "\t" placeholder still advances, although nothing is written).
+        curX++;
+        if (curX >= cols) {
+          curX = 0;
+          curY++;
+        }
       }
+      this._cursor = [curX, curY];
+      this._lastFg = lastFg;
+      this._lastBg = lastBg;
+    }
+    /**
+     * Differential encoding of an incremental tick: only slots whose resolved
+     * state differs from the shadow are emitted, packed into row-order runs.
+     * Cursor tracking follows the real terminal advance (wide glyphs take two
+     * columns); an absolute move is emitted whenever the next slot is not at
+     * the current cursor, so placement is always exact.
+     */;
+    _proto8._encodeDiff = function _encodeDiff(out) {
+      var changes = [];
+      for (var _iterator4 = _createForOfIteratorHelperLoose(this._pending.values()), _step4; !(_step4 = _iterator4()).done;) {
+        var _p = _step4.value;
+        var old = this._shadow.get(_p.x + "," + _p.y);
+        if (!old || old.glyph !== _p.glyph || old.fg !== _p.fg || old.bg !== _p.bg) {
+          changes.push(_p);
+        }
+      }
+      if (changes.length === 0) {
+        return;
+      }
+      // Draw order is row-major for the game scene; sorting keeps runs packed
+      // regardless of how the dirty set was iterated.
+      changes.sort(function (a, b) {
+        return a.y - b.y || a.x - b.x;
+      });
+      var curX = this._cursor[0];
+      var curY = this._cursor[1];
+      var lastFg = this._lastFg;
+      var lastBg = this._lastBg;
+      var moveTo = function moveTo(x, y) {
+        if (x === curX && y === curY) {
+          return;
+        }
+        out.push(positionToAnsi(x, y));
+        curX = x;
+        curY = y;
+      };
+      // Emit only the SGR attributes that actually changed. The background is
+      // constant in the target scene, so most transitions are a short
+      // `38;5;N` sequence instead of the legacy full `0;38;5;..;48;5;..`.
+      // All forms resolve to the same 256-color indices on any terminal.
+      var colorTo = function colorTo(fg, bg) {
+        if (fg === lastFg && bg === lastBg) {
+          return;
+        }
+        if (lastFg < 0 || lastBg < 0) {
+          // No established SGR state yet: emit the explicit full pair.
+          out.push(colorToAnsi(fg, bg));
+        } else if (fg !== lastFg && bg !== lastBg) {
+          out.push("\x1B[38;5;" + fg + ";48;5;" + bg + "m");
+        } else if (fg !== lastFg) {
+          out.push("\x1B[38;5;" + fg + "m");
+        } else {
+          out.push("\x1B[48;5;" + bg + "m");
+        }
+        lastFg = fg;
+        lastBg = bg;
+      };
+      for (var _i = 0, _changes = changes; _i < _changes.length; _i++) {
+        var p = _changes[_i];
+        if (p.glyph === "\t") {
+          // Wide-char trailing placeholder: no bytes; the preceding wide
+          // glyph already advanced the real cursor by two columns.
+          continue;
+        }
+        moveTo(p.x, p.y);
+        colorTo(p.fg, p.bg);
+        out.push(p.glyph);
+        curX = p.x + stringWidth(p.glyph);
+        curY = p.y;
+      }
+      this._cursor = [curX, curY];
+      this._lastFg = lastFg;
+      this._lastBg = lastBg;
     };
     _proto8.computeFontSize = function computeFontSize() {
       throw new Error("Terminal backend has no notion of font size");
@@ -1518,8 +1712,8 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
     }); /* insert fake newline to fix the last text line */
     /* remove trailing space from text tokens before newlines */
     var lastTextToken = null;
-    for (var _i = 0; _i < tokens.length; _i++) {
-      var _token2 = tokens[_i];
+    for (var _i2 = 0; _i2 < tokens.length; _i2++) {
+      var _token2 = tokens[_i2];
       switch (_token2.type) {
         case TYPE_TEXT:
           lastTextToken = _token2;
@@ -2144,13 +2338,16 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
         this._backend.clear();
         for (var id in this._data) {
           this._draw(id, false);
-        } // redraw cached data 
+        } // redraw cached data
       } else {
-        // draw only dirty 
+        // draw only dirty
         for (var key in this._dirty) {
           this._draw(key, true);
         }
       }
+      // Let batching backends (e.g. the differential term renderer) emit
+      // the packed frame now, still inside this refresh tick.
+      this._backend.flush();
       this._dirty = false;
     }
     /**
@@ -2222,9 +2419,9 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
         this._priorValues[tokens[i]] = this._options.prior;
       }
       tokens = this._prefix.concat(tokens).concat(this._suffix); /* add boundary symbols */
-      for (var _i2 = this._options.order; _i2 < tokens.length; _i2++) {
-        var context = tokens.slice(_i2 - this._options.order, _i2);
-        var event = tokens[_i2];
+      for (var _i3 = this._options.order; _i3 < tokens.length; _i3++) {
+        var context = tokens.slice(_i3 - this._options.order, _i3);
+        var event = tokens[_i3];
         for (var j = 0; j < context.length; j++) {
           var subcontext = context.slice(j);
           this._observeEvent(subcontext, event);
@@ -2410,8 +2607,8 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
     _proto11.minNode = function minNode(numbers) {
       var validnumbers = numbers.filter(this.existNode.bind(this));
       var minimal = validnumbers[0];
-      for (var _iterator = _createForOfIteratorHelperLoose(validnumbers), _step; !(_step = _iterator()).done;) {
-        var i = _step.value;
+      for (var _iterator5 = _createForOfIteratorHelperLoose(validnumbers), _step5; !(_step5 = _iterator5()).done;) {
+        var i = _step5.value;
         if (this.lessThan(this.heap[i], this.heap[minimal])) {
           minimal = i;
         }
@@ -3144,13 +3341,13 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
     PreciseShadowcasting: PreciseShadowcasting,
     RecursiveShadowcasting: RecursiveShadowcasting
   };
-  var Map = /*#__PURE__*/function () {
+  var Map$1 = /*#__PURE__*/function () {
     /**
      * @class Base map generator
      * @param {int} [width=ROT.DEFAULT_WIDTH]
      * @param {int} [height=ROT.DEFAULT_HEIGHT]
      */
-    function Map(width, height) {
+    function Map$1(width, height) {
       if (width === void 0) {
         width = DEFAULT_WIDTH;
       }
@@ -3160,7 +3357,7 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       this._width = width;
       this._height = height;
     }
-    var _proto21 = Map.prototype;
+    var _proto21 = Map$1.prototype;
     _proto21._fillMap = function _fillMap(value) {
       var map = [];
       for (var i = 0; i < this._width; i++) {
@@ -3171,16 +3368,16 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       }
       return map;
     };
-    return Map;
+    return Map$1;
   }();
   /**
    * @class Simple empty rectangular room
    * @augments ROT.Map
    */
-  var Arena = /*#__PURE__*/function (_Map) {
-    _inheritsLoose(Arena, _Map);
+  var Arena = /*#__PURE__*/function (_Map$) {
+    _inheritsLoose(Arena, _Map$);
     function Arena() {
-      return _Map.apply(this, arguments) || this;
+      return _Map$.apply(this, arguments) || this;
     }
     var _proto22 = Arena.prototype;
     _proto22.create = function create(callback) {
@@ -3195,16 +3392,16 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       return this;
     };
     return Arena;
-  }(Map);
+  }(Map$1);
   /**
    * @class Dungeon map: has rooms and corridors
    * @augments ROT.Map
    */
-  var Dungeon = /*#__PURE__*/function (_Map2) {
-    _inheritsLoose(Dungeon, _Map2);
+  var Dungeon = /*#__PURE__*/function (_Map$2) {
+    _inheritsLoose(Dungeon, _Map$2);
     function Dungeon(width, height) {
       var _this10;
-      _this10 = _Map2.call(this, width, height) || this;
+      _this10 = _Map$2.call(this, width, height) || this;
       _this10._rooms = [];
       _this10._corridors = [];
       return _this10;
@@ -3225,7 +3422,7 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       return this._corridors;
     };
     return Dungeon;
-  }(Map);
+  }(Map$1);
   /**
    * @class Dungeon feature; has own .create() method
    */
@@ -3654,8 +3851,8 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       return null;
     }
     /**
-     * Generates connectors beween rooms
-     * @returns {bool} success Was this attempt successfull?
+     * Generates connectors between rooms
+     * @returns {bool} success Was this attempt successful?
      */;
     _proto26._generateCorridors = function _generateCorridors() {
       var cnt = 0;
@@ -3871,9 +4068,9 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
           }
         }
       }
-      for (var _i3 = avail.length - 1; _i3 >= 0; _i3--) {
-        if (!avail[_i3]) {
-          avail.splice(_i3, 1);
+      for (var _i4 = avail.length - 1; _i4 >= 0; _i4--) {
+        if (!avail[_i4]) {
+          avail.splice(_i4, 1);
         }
       }
       return avail.length ? RNG$1.getItem(avail) : null;
@@ -3920,14 +4117,14 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
    * @param {int[]} [options.survive] List of neighbor counts for an existing  cell to survive
    * @param {int} [options.topology] Topology 4 or 6 or 8
    */
-  var Cellular = /*#__PURE__*/function (_Map3) {
-    _inheritsLoose(Cellular, _Map3);
+  var Cellular = /*#__PURE__*/function (_Map$3) {
+    _inheritsLoose(Cellular, _Map$3);
     function Cellular(width, height, options) {
       var _this14;
       if (options === void 0) {
         options = {};
       }
-      _this14 = _Map3.call(this, width, height) || this;
+      _this14 = _Map$3.call(this, width, height) || this;
       _this14._options = {
         born: [5, 6, 7, 8],
         survive: [4, 5, 6, 7, 8],
@@ -4051,9 +4248,9 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       this._findConnected(connected, notConnected, [start], false, value);
       while (Object.keys(notConnected).length > 0) {
         // find two points from notConnected to connected
-        var _p = this._getFromTo(connected, notConnected);
-        var from = _p[0]; // notConnected
-        var to = _p[1]; // connected
+        var _p2 = this._getFromTo(connected, notConnected);
+        var from = _p2[0]; // notConnected
+        var to = _p2[1]; // connected
         // find everything connected to the starting point
         var local = {};
         local[this._pointKey(from)] = from;
@@ -4163,9 +4360,9 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       }
       for (var yy = a[1]; yy < b[1]; yy++) {
         this._map[x][yy] = value;
-        var _p2 = [x, yy];
-        var _pkey = this._pointKey(_p2);
-        connected[_pkey] = _p2;
+        var _p3 = [x, yy];
+        var _pkey = this._pointKey(_p3);
+        connected[_pkey] = _p3;
         delete notConnected[_pkey];
       }
       if (connectionCallback && a[1] < b[1]) {
@@ -4221,7 +4418,7 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       return p[0] + "." + p[1];
     };
     return Cellular;
-  }(Map);
+  }(Map$1);
   var FEATURES = {
     "room": Room,
     "corridor": Corridor
@@ -4296,7 +4493,7 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
           featureAttempts++;
           if (this._tryFeature(x, y, dir[0], dir[1])) {
             /* feature added */
-            //if (this._rooms.length + this._corridors.length == 2) { this._rooms[0].addDoor(x, y); } /* first room oficially has doors */
+            //if (this._rooms.length + this._corridors.length == 2) { this._rooms[0].addDoor(x, y); } /* first room officially has doors */
             this._removeSurroundingWalls(x, y);
             this._removeSurroundingWalls(x - dir[0], y - dir[1]);
             break;
@@ -4475,10 +4672,10 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
    * Maze generator - Eller's algorithm
    * See http://homepages.cwi.nl/~tromp/maze.html for explanation
    */
-  var EllerMaze = /*#__PURE__*/function (_Map4) {
-    _inheritsLoose(EllerMaze, _Map4);
+  var EllerMaze = /*#__PURE__*/function (_Map$4) {
+    _inheritsLoose(EllerMaze, _Map$4);
     function EllerMaze() {
-      return _Map4.apply(this, arguments) || this;
+      return _Map$4.apply(this, arguments) || this;
     }
     var _proto29 = EllerMaze.prototype;
     _proto29.create = function create(callback) {
@@ -4495,20 +4692,20 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       var j;
       for (j = 1; j + 3 < this._height; j += 2) {
         /* one row */
-        for (var _i4 = 0; _i4 < w; _i4++) {
+        for (var _i5 = 0; _i5 < w; _i5++) {
           /* cell coords (will be always empty) */
-          var x = 2 * _i4 + 1;
+          var x = 2 * _i5 + 1;
           var y = j;
           map[x][y] = 0;
           /* right connection */
-          if (_i4 != L[_i4 + 1] && RNG$1.getUniform() > rand) {
-            addToList(_i4, L, R);
+          if (_i5 != L[_i5 + 1] && RNG$1.getUniform() > rand) {
+            addToList(_i5, L, R);
             map[x + 1][y] = 0;
           }
           /* bottom connection */
-          if (_i4 != L[_i4] && RNG$1.getUniform() > rand) {
+          if (_i5 != L[_i5] && RNG$1.getUniform() > rand) {
             /* remove connection */
-            removeFromList(_i4, L, R);
+            removeFromList(_i5, L, R);
           } else {
             /* create connection */
             map[x][y + 1] = 0;
@@ -4516,37 +4713,37 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
         }
       }
       /* last row */
-      for (var _i5 = 0; _i5 < w; _i5++) {
+      for (var _i6 = 0; _i6 < w; _i6++) {
         /* cell coords (will be always empty) */
-        var _x2 = 2 * _i5 + 1;
+        var _x2 = 2 * _i6 + 1;
         var _y2 = j;
         map[_x2][_y2] = 0;
         /* right connection */
-        if (_i5 != L[_i5 + 1] && (_i5 == L[_i5] || RNG$1.getUniform() > rand)) {
+        if (_i6 != L[_i6 + 1] && (_i6 == L[_i6] || RNG$1.getUniform() > rand)) {
           /* dig right also if the cell is separated, so it gets connected to the rest of maze */
-          addToList(_i5, L, R);
+          addToList(_i6, L, R);
           map[_x2 + 1][_y2] = 0;
         }
-        removeFromList(_i5, L, R);
+        removeFromList(_i6, L, R);
       }
-      for (var _i6 = 0; _i6 < this._width; _i6++) {
+      for (var _i7 = 0; _i7 < this._width; _i7++) {
         for (var _j = 0; _j < this._height; _j++) {
-          callback(_i6, _j, map[_i6][_j]);
+          callback(_i7, _j, map[_i7][_j]);
         }
       }
       return this;
     };
     return EllerMaze;
-  }(Map);
+  }(Map$1);
   /**
    * @class Recursively divided maze, http://en.wikipedia.org/wiki/Maze_generation_algorithm#Recursive_division_method
    * @augments ROT.Map
    */
-  var DividedMaze = /*#__PURE__*/function (_Map5) {
-    _inheritsLoose(DividedMaze, _Map5);
+  var DividedMaze = /*#__PURE__*/function (_Map$5) {
+    _inheritsLoose(DividedMaze, _Map$5);
     function DividedMaze() {
       var _this16;
-      _this16 = _Map5.apply(this, arguments) || this;
+      _this16 = _Map$5.apply(this, arguments) || this;
       _this16._stack = [];
       _this16._map = [];
       return _this16;
@@ -4565,9 +4762,9 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       }
       this._stack = [[1, 1, w - 2, h - 2]];
       this._process();
-      for (var _i7 = 0; _i7 < w; _i7++) {
+      for (var _i8 = 0; _i8 < w; _i8++) {
         for (var _j2 = 0; _j2 < h; _j2++) {
-          callback(_i7, _j2, this._map[_i7][_j2]);
+          callback(_i8, _j2, this._map[_i8][_j2]);
         }
       }
       this._map = [];
@@ -4605,15 +4802,15 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       var walls = [];
       var w = [];
       walls.push(w); /* left part */
-      for (var _i8 = room[0]; _i8 < x; _i8++) {
-        this._map[_i8][y] = 1;
-        if (_i8 % 2) w.push([_i8, y]);
+      for (var _i9 = room[0]; _i9 < x; _i9++) {
+        this._map[_i9][y] = 1;
+        if (_i9 % 2) w.push([_i9, y]);
       }
       w = [];
       walls.push(w); /* right part */
-      for (var _i9 = x + 1; _i9 <= room[2]; _i9++) {
-        this._map[_i9][y] = 1;
-        if (_i9 % 2) w.push([_i9, y]);
+      for (var _i10 = x + 1; _i10 <= room[2]; _i10++) {
+        this._map[_i10][y] = 1;
+        if (_i10 % 2) w.push([_i10, y]);
       }
       w = [];
       walls.push(w); /* top part */
@@ -4628,8 +4825,8 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
         if (_j4 % 2) w.push([x, _j4]);
       }
       var solid = RNG$1.getItem(walls);
-      for (var _i10 = 0; _i10 < walls.length; _i10++) {
-        var _w = walls[_i10];
+      for (var _i11 = 0; _i11 < walls.length; _i11++) {
+        var _w = walls[_i11];
         if (_w == solid) {
           continue;
         }
@@ -4642,19 +4839,19 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       this._stack.push([x + 1, y + 1, room[2], room[3]]); /* right bottom */
     };
     return DividedMaze;
-  }(Map);
+  }(Map$1);
   /**
    * Icey's Maze generator
    * See http://roguebasin.com/index.php/Simple_maze for explanation
    */
-  var IceyMaze = /*#__PURE__*/function (_Map6) {
-    _inheritsLoose(IceyMaze, _Map6);
+  var IceyMaze = /*#__PURE__*/function (_Map$6) {
+    _inheritsLoose(IceyMaze, _Map$6);
     function IceyMaze(width, height, regularity) {
       var _this17;
       if (regularity === void 0) {
         regularity = 0;
       }
-      _this17 = _Map6.call(this, width, height) || this;
+      _this17 = _Map$6.call(this, width, height) || this;
       _this17._regularity = regularity;
       _this17._map = [];
       return _this17;
@@ -4702,9 +4899,9 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
           } while (!blocked);
         }
       } while (done + 1 < width * height / 4);
-      for (var _i11 = 0; _i11 < this._width; _i11++) {
+      for (var _i12 = 0; _i12 < this._width; _i12++) {
         for (var j = 0; j < this._height; j++) {
-          callback(_i11, j, map[_i11][j]);
+          callback(_i12, j, map[_i12][j]);
         }
       }
       this._map = [];
@@ -4749,16 +4946,16 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       return map[x][y];
     };
     return IceyMaze;
-  }(Map);
+  }(Map$1);
   /**
-   * Dungeon generator which uses the "orginal" Rogue dungeon generation algorithm. See https://github.com/Davidslv/rogue-like/blob/master/docs/references/Mark_Damon_Hughes/07_Roguelike_Dungeon_Generation.md
+   * Dungeon generator which uses the "original" Rogue dungeon generation algorithm. See https://github.com/Davidslv/rogue-like/blob/master/docs/references/Mark_Damon_Hughes/07_Roguelike_Dungeon_Generation.md
    * @author hyakugei
    */
-  var Rogue = /*#__PURE__*/function (_Map7) {
-    _inheritsLoose(Rogue, _Map7);
+  var Rogue = /*#__PURE__*/function (_Map$7) {
+    _inheritsLoose(Rogue, _Map$7);
     function Rogue(width, height, options) {
       var _this18;
-      _this18 = _Map7.call(this, width, height) || this;
+      _this18 = _Map$7.call(this, width, height) || this;
       _this18.map = [];
       _this18.rooms = [];
       _this18.connectedCells = [];
@@ -5101,7 +5298,7 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       }
     };
     return Rogue;
-  }(Map);
+  }(Map$1);
   var index$2 = {
     Arena: Arena,
     Uniform: Uniform,
@@ -5146,9 +5343,9 @@ function _setPrototypeOf(o, p) { _setPrototypeOf = Object.setPrototypeOf ? Objec
       permutations = RNG$1.shuffle(permutations);
       _this19._perms = [];
       _this19._indexes = [];
-      for (var _i12 = 0; _i12 < 2 * gradients; _i12++) {
-        _this19._perms.push(permutations[_i12 % gradients]);
-        _this19._indexes.push(_this19._perms[_i12] % _this19._gradients.length);
+      for (var _i13 = 0; _i13 < 2 * gradients; _i13++) {
+        _this19._perms.push(permutations[_i13 % gradients]);
+        _this19._indexes.push(_this19._perms[_i13] % _this19._gradients.length);
       }
       return _this19;
     }

@@ -281,10 +281,14 @@ export default class Display {
 
 		if (this._dirty === true) { // draw all
 			this._backend.clear();
-			for (let id in this._data) { this._draw(id, false); } // redraw cached data 
-		} else { // draw only dirty 
+			for (let id in this._data) { this._draw(id, false); } // redraw cached data
+		} else { // draw only dirty
 			for (let key in this._dirty) { this._draw(key, true); }
 		}
+
+		// Let batching backends (e.g. the differential term renderer) emit
+		// the packed frame now, still inside this refresh tick.
+		this._backend.flush();
 
 		this._dirty = false;
 	}

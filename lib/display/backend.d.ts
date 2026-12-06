@@ -10,6 +10,12 @@ export default abstract class Backend {
     abstract schedule(cb: () => void): void;
     abstract clear(): void;
     abstract draw(data: DisplayData, clearBefore: boolean): void;
+    /**
+     * Called once after a refresh tick has pushed all of its draw() calls.
+     * Backends that batch/diff updates (the terminal backend) flush their
+     * accumulated output here. Default is a no-op for immediate-mode backends.
+     */
+    flush(): void;
     abstract computeSize(availWidth: number, availHeight: number): [number, number];
     abstract computeFontSize(availWidth: number, availHeight: number): number;
     abstract eventToPosition(x: number, y: number): [number, number];
